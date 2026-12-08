@@ -12,7 +12,7 @@ from sqlalchemy import select
 from services.api.db import *
 from services.api.common import get, project_dir, safe_path, read_secret, emit, graph_from_db, save_graph
 from .policy import RESEARCH_POLICY, ROLES, TOOLS, agent_policy
-from .provider import ModelClient, ProviderError
+from .provider import ModelClient, ProviderError, no_generation_usage
 from .schemas import tool_definitions, decode_tool_call, json_action_schema
 from .code_writes import write_file_chunk
 from .context_store import ContextStore, pack_context, recover_context_rejection, provider_working_preference
@@ -791,10 +791,19 @@ def run_agent(run_id, workspace, config):
     client = ModelClient(provider, read_secret(provider.get('credential_ref')), config.get('allow_paid', False))
     from .policy import instruction_metadata
     client.config = {**client.config, **instruction_metadata(role, config, profile, role_instruction)}
-    for key in ('adaptive_output_budget', 'adaptive_output_fallback_tokens', 'output_recovery_attempts',
-                'research_stage', 'task_complexity'):
-        if key in config:
-            client.config = {**client.config, key: config[key]}
+    output_policy_keys = ('adaptive_output_budget', 'adaptive_output_fallback_tokens', 'output_recovery_attempts')
+    initial_output_policy = {key: config[key] for key in (*output_policy_keys, 'research_stage', 'task_complexity')
+                             if key in config}
+    client.config = {**client.config, **initial_output_policy}
+    base_output_policy = {key: client.config[key] for key in output_policy_keys if key in client.config}
+
+    def refresh_output_policy(project, task_run):
+        policy = dict(base_output_policy)
+        for values in (project.config.get('agent_execution', {}), task_run.config):
+            policy.update({key: values[key] for key in output_policy_keys if key in values})
+        client.config = {**{key: value for key, value in client.config.items() if key not in output_policy_keys},
+                         **policy}
+
     tool = ToolRuntime(run_id, workspace, allowed, config)
     from .tool_policy import runtime_tools
     with Session() as s:
@@ -1086,6 +1095,7 @@ finish requires {"tool":"finish","arguments":{"summary":"observed outcome","arti
             from .tool_policy import runtime_tools
             effective = runtime_tools(s, current, tool.role_tools)
             live_defaults = current_project.config.get('agent_execution', {})
+            refresh_output_policy(current_project, current)
             editable_keys = ('agent_budget', 'max_steps', 'execution_round', 'round_steps', 'context_char_budget', 'context_policy',
                 'adaptive_output_budget', 'adaptive_output_fallback_tokens', 'step_budget_policy', 'output_recovery_attempts',
                 'progress_recovery', 'progress_read_repeat_threshold', 'readonly_paths', 'denied_readonly_paths', 'bubblewrap')
@@ -1209,28 +1219,27 @@ finish requires {"tool":"finish","arguments":{"summary":"observed outcome","arti
             if client.api == 'codex_cli':
                 client.config['_forest_action_schema'] = json_action_schema(request_tools)
             request_definitions = tool_definitions(request_tools) if client.native_tools else None
-            from .output_budget import output_allocation
             recovery_state = state.get('output_recovery') or {}
             requested_output = recovery_state.get('next_output_tokens') if recovery_state.get('pending') else None
             stage = config.get('research_stage') or config.get('task_complexity') or config.get('kind') or 'research'
             client._discover_local_capabilities()
-            allocation = output_allocation(client.config, request_messages, stage=stage, requested=requested_output)
+            request_path, request_payload, allocation = client.prepare_request(
+                request_messages, tools=request_definitions, max_output_tokens=requested_output, output_stage=stage)
             if allocation['tokens'] < 1:
                 exc = ProviderError('No output capacity remains in the declared model context window',
-                                    code='context_window_exceeded')
+                                    code='context_window_exceeded', usage=no_generation_usage('local_context_preflight'))
                 if recover_context_rejection(state, exc):
                     save()
                     continue
                 state.update(status='recovering_context')
                 state.setdefault('context_recovery_history', []).append({
-                    'code': exc.code, 'reason': 'No model output capacity remains after bounded context repacking.'})
+                    'code': exc.code, 'reason': 'No model output capacity remains after bounded context repacking.',
+                    'output_budget': allocation})
                 save()
                 decision = recover_route({'category': 'model_error', 'message': str(exc)})
                 wait = checkpoint_round(state, reason='Context recovery checkpointed', decision=decision)
                 save()
                 raise AgentYield(wait_for=wait, resume_after=time.time(), reason='Context recovery checkpointed')
-            request_path, request_payload = client.build_request(request_messages, tools=request_definitions,
-                                                                  max_output_tokens=allocation['tokens'])
             original_task_present = any(message.get('role') == task['role'] and message.get('content') == task['content']
                                         for message in request_messages)
             request_context = {'task_delivery': 'original_message' if original_task_present else 'managed_context',
@@ -1257,7 +1266,8 @@ finish requires {"tool":"finish","arguments":{"summary":"observed outcome","arti
             try:
                 response = client.complete(request_messages,
                                            tools=request_definitions,
-                                           max_output_tokens=allocation['tokens'], recover_truncation=False)
+                                           max_output_tokens=allocation['tokens'], output_stage=stage,
+                                           recover_truncation=False)
             except BudgetExceeded as exc:
                 state['pending_model_request'] = None
                 state['active_seconds'] += time.monotonic() - started
@@ -1277,9 +1287,13 @@ finish requires {"tool":"finish","arguments":{"summary":"observed outcome","arti
                     raise AgentYield(status='waiting_input', reason='Model transport outcome is unknown; reconcile its receipt before another request') from exc
                 state['pending_model_request'] = None
                 save()  # Account for every received failure before considering another request.
-                recover = recover_context_rejection(state, exc) or prepare_output_recovery(
-                    state, exc, config, tool.allowed, messages=request_messages,
-                    output_budget=allocation['tokens'])
+                recover = recover_context_rejection(state, exc)
+                if not recover and exc.code == 'incomplete_response':
+                    with Session() as s:
+                        live_run = get(s, TaskRun, run_id)
+                        refresh_output_policy(get(s, Project, live_run.project_id), live_run)
+                    recover = prepare_output_recovery(state, exc, client.config, tool.allowed, messages=request_messages,
+                        output_budget=allocation['tokens'], estimated_input_tokens=allocation['estimated_input_tokens'])
                 save()
                 if recover:
                     continue  # Recheck the same run's step/time/token/spending limits.

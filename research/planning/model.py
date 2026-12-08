@@ -16,7 +16,7 @@ from research.agents.context_store import (ContextStore, pack_context, recover_c
                                           provider_working_preference, can_attempt_direct, original_task_brief)
 from research.agents.budget import BudgetExceeded
 from research.agents.processes import atomic_json
-from research.agents.provider import ProviderError
+from research.agents.provider import ProviderError, is_local_context_preflight
 from .loop import compact_planning_context
 
 
@@ -312,11 +312,12 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
                     })
                     if repair_error.code == 'context_window_exceeded' and not repair_error.ambiguous:
                         direct_failure = repair_error
-                        managed_initial_requests = response.get('output_recovery', {}).get('request_count', 1) + 1
+                        repair_sent = not is_local_context_preflight(repair_error)
+                        managed_initial_requests = response.get('output_recovery', {}).get('request_count', 1) + repair_sent
                         managed_initial_responses = [
                             {key: response.get(key) for key in ('usage', 'model', 'elapsed') if key in response},
                             *([{'usage': repair_error.usage, 'model': repair_error.model, 'elapsed': 0}]
-                              if repair_error.usage else []),
+                              if repair_sent and repair_error.usage else []),
                         ]
                         managed_initial_failures = [{
                             'code': repair_error.code, 'request_id': repair_error.request_id,
@@ -372,10 +373,11 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
     messages[0]['content'] += '\n' + PROTOCOL
     if pointers:
         messages[1]['content'] += '\nFULL RETRIEVABLE ORIGINAL MATERIALS: ' + json.dumps(pointers, ensure_ascii=False)
+    direct_sent = direct_failure is not None and not is_local_context_preflight(direct_failure)
     state = {'messages': messages,
              'transcript': [], 'status': 'reading_context',
              'original_task_brief':task_brief,
-             'model_requests': managed_initial_requests or (1 if direct_failure is not None else 0),
+             'model_requests': managed_initial_requests or int(direct_sent),
              'responses': managed_initial_responses}
     if direct_failure is not None:
         state['context_management'] = {'input_characters': message_chars(messages)}
@@ -383,7 +385,7 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
             recover_context_rejection(state, direct_failure)
         state['failures'] = managed_initial_failures or [{'code': direct_failure.code, 'request_id': direct_failure.request_id,
                              'usage': direct_failure.usage, 'ambiguous': False}]
-        if direct_failure.usage and not managed_initial_failures:
+        if direct_sent and direct_failure.usage and not managed_initial_failures:
             state['responses'].append({'usage': direct_failure.usage, 'model': direct_failure.model})
         if direct_failure.code == 'incomplete_response':
             state['output_split_recovery'] = {'attempts': 1, 'received': {}, 'pending': True, 'total': None}
@@ -404,7 +406,8 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
 
     save()
     while True:
-        preference=provider_working_preference(client,char_hint,len(json.dumps([READ,SUBMIT])))
+        preference=provider_working_preference(client,char_hint,
+                                               len(json.dumps([READ,SUBMIT])) if native else 0)
         messages = pack_context(state, directory, char_hint, provider_preference=preference)
         store = ContextStore(directory)
         pending = store.pending()
@@ -420,7 +423,6 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
         messages.append(footer)
         if not native:
             messages.append({'role': 'user', 'content': 'Return one JSON tool action: {"tool":"read_context_segment","arguments":{"segment_id":"...","offset":0,"limit":6000,"notes":null}} or {"tool":"submit_result","arguments":{"result_json":"Complete requested JSON object as a string"}}. Submission is allowed only when next_required is null. Current next_required: ' + json.dumps(pending)})
-        state['model_requests'] += 1
         save()
         started = time.monotonic()
         try:
@@ -429,12 +431,14 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
         except ProviderError as error:
             attempts=getattr(error,'output_recovery_history',None) or [{'code': error.code, 'request_id': error.request_id,
                 'usage': error.usage, 'ambiguous': error.ambiguous, 'elapsed_seconds': time.monotonic() - started}]
-            state['model_requests'] += max(0,len(attempts)-1)
+            sent = not is_local_context_preflight(error)
+            if sent:
+                state['model_requests'] += len(attempts)
             state.setdefault('failures', []).extend({'code':item.get('incomplete_reason') or error.code,
                 'request_id':item.get('request_id'), 'usage':item.get('usage'),
                 'ambiguous':error.ambiguous, 'elapsed':item.get('elapsed_seconds')} for item in attempts)
             state['responses'].extend({'usage':item.get('usage'), 'model':item.get('model',error.model),
-                'elapsed':item.get('elapsed_seconds',0)} for item in attempts if item.get('usage'))
+                'elapsed':item.get('elapsed_seconds',0)} for item in attempts if sent and item.get('usage'))
             recovered = recover_context_rejection(state, error)
             if (output_retry_attempts is None and not recovered and error.code == 'incomplete_response'
                     and error.incomplete_reason == 'max_output_tokens' and not error.ambiguous):
@@ -453,7 +457,7 @@ def context_model_json(client, messages, workspace, *, char_hint=48000, material
             raise
         response['elapsed'] = response.get('elapsed', time.monotonic() - started)
         internal_attempts=response.get('output_recovery',{}).get('request_count',1)
-        state['model_requests'] += max(0,internal_attempts-1)
+        state['model_requests'] += internal_attempts
         state['responses'].append(response)
         state['context_management']['consecutive_rejections'] = 0
         state['messages'].append({'role': 'assistant', 'content': response['text'],

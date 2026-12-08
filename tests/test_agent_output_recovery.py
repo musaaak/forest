@@ -107,7 +107,7 @@ def test_chunk_bounds_validate_native_and_real_writes(tmp_path):
             write_file_chunk(tmp_path / 'source.py', 'print(1)', offset)
 
 
-@pytest.mark.parametrize('scenario', ['chunks', 'transport', 'budget', 'dynamic-steps', 'errors'])
+@pytest.mark.parametrize('scenario', ['chunks', 'transport', 'budget', 'dynamic-steps', 'errors', 'live-output-policy'])
 def test_actual_recovery_components(tmp_path, scenario):
     env = {**os.environ, 'FOREST_DATABASE_URL': 'sqlite:///' + str(tmp_path / 'recovery.db'),
            'FOREST_DATA_DIR': str(tmp_path / 'data'), 'PYTHONPATH': str(ROOT)}
@@ -298,6 +298,51 @@ if __name__ == '__main__':
         output = json.loads(tool.processes.read_output(launched['process_id'])['content'])
         assert output == {'sum': sum(i*i for i in range(150)), 'count': 150}
         print('152 real chunks -> editable Python source -> actual interpreter result; crash replay and path/offset checks passed')
+
+    elif scenario == 'live-output-policy':
+        received = []
+
+        class Transport(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                with Session.begin() as session:
+                    session.get(TaskRun, run_id).config = {'output_recovery_attempts': 0}
+                body = json.dumps({
+                    'id': 'truncated', 'status': 'incomplete',
+                    'incomplete_details': {'reason': 'max_output_tokens'},
+                    'usage': {'input_tokens': 200, 'output_tokens': 128}, 'output': [],
+                }).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Transport)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        config = {'provider_snapshot': {'kind': 'openai', 'base_url': f'http://127.0.0.1:{server.server_port}/v1',
+                  'model': 'offline-live-policy', 'config': {'api': 'responses', 'max_retries': 0,
+                  'model_capabilities': {'context_window_tokens': 32000}}},
+                  'execution_backend': 'local', 'output_recovery_attempts': 1,
+                  'adaptive_output_budget': {'initial_tokens': 128},
+                  'instructions': 'Inspect local evidence and return a complete action.'}
+        try:
+            with pytest.raises(AgentYield):
+                run_agent(run_id, workspace, config)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        saved = json.loads((workspace / 'agent_session.json').read_text())
+        assert len(received) == 1, received
+        assert received[0]['max_output_tokens'] == 128
+        assert saved['transcript'][-1]['error']['incomplete_reason'] == 'max_output_tokens'
+        assert 'output_recovery' not in saved
+        ledger = json.loads((workspace.parent / 'agent_usage.json').read_text())
+        assert ledger['totals']['output_tokens'] == 128
 
     elif scenario == 'transport':
         with socket.socket() as held:

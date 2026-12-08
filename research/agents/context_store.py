@@ -199,13 +199,10 @@ def provider_working_preference(client, preference, schema_characters=0):
         if isinstance(configured,bool) or not isinstance(configured,int) or configured<2500:
             raise ValueError('working_context_chars must be an integer of at least 2500')
         preference=configured
-    capabilities = config.get('model_capabilities') or {}
-    window = config.get('context_window_tokens', capabilities.get('context_window_tokens'))
-    if window is None and client.api == 'ollama':
-        window = config.get('context_length')
-    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+    from .output_budget import model_capabilities, output_allocation
+    window = model_capabilities(config).get('context_window_tokens')
+    if window is None:
         return preference
-    from .output_budget import output_allocation
     output = output_allocation(config, [], stage=config.get('output_stage')).get('tokens', 1)
     output = max(1, int(output))
     estimate = (window - output) * 3 - schema_characters - 2000
@@ -441,8 +438,11 @@ def recover_context_rejection(state, error):
     if count and target >= management.get('repack_target', previous):
         return False
     management.update(consecutive_rejections=count + 1, repack_target=target)
+    from .provider import is_local_context_preflight
+    source = ('Local declared context preflight' if is_local_context_preflight(error)
+              else 'Explicit provider context-window rejection')
     state.setdefault('context_recovery_history', []).append({'request_id': error.request_id,
         'previous_input_characters': previous, 'next_working_target': target, 'recorded_at': time.time(),
-        'reason': 'Explicit provider context-window rejection; no generation; original context retained.'})
+        'reason': f'{source}; no generation; original context retained.'})
     state['status'] = 'recovering_context'
     return True

@@ -102,8 +102,14 @@ def test_provider_payload_uses_request_budget_and_ollama_context_only_when_decla
     assert 'num_ctx' not in payload['options']
     declared = ModelClient({'kind': 'ollama', 'base_url': 'http://localhost:11434', 'model': 'local',
                             'config': {'model_capabilities': {'context_window_tokens': 4096}}})
-    _, payload = declared.build_request([{'role': 'user', 'content': 'task'}], max_output_tokens=321)
-    assert payload['options']['num_ctx'] == 4096
+    messages = [{'role': 'user', 'content': 'task'}]
+    with pytest.raises(ProviderError) as caught:
+        declared.build_request(messages, max_output_tokens=321)
+    assert caught.value.code == 'context_window_exceeded'
+    declared.config['model_capabilities']['context_window_tokens'] = 8192
+    _, payload = declared.build_request(messages, max_output_tokens=321)
+    assert payload['options']['num_ctx'] == 8192
+    assert payload['options']['num_predict'] == 321
 
 
 def test_actual_truncation_retries_within_declared_cap_and_aggregates_usage():

@@ -24,15 +24,14 @@ import os
 from research.agents import runtime
 from services.api.db import Session,TaskRun
 
-class SubmissionModelFixture:
+class SubmissionModelFixture(runtime.ModelClient):
     native_tools=False
     api='ollama'
     request_guard=True
     def __init__(self,provider,credential=None,allow_paid=False):
+        self.provider=provider
         self.config=deepcopy(provider.get('config',{}))
     def _discover_local_capabilities(self):pass
-    def build_request(self,messages,tools=None,max_output_tokens=None):
-        return 'test-fixture',{'messages':messages,'tools':tools}
     def complete(self,messages,**kwargs):
         submitted=any('SUBMISSION SETTLED' in str(message.get('content','')) for message in messages)
         action={'tool':'finish','arguments':{'summary':'Observed real submitted receipt','artifacts':[]}} if submitted else {

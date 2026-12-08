@@ -31,6 +31,42 @@ class ProviderError(RuntimeError):
         self.requested_output_tokens = requested_output_tokens
 
 
+
+def is_local_context_preflight(error):
+    return error.code == 'context_window_exceeded' and (
+        error.usage or {}).get('cost_source') == 'local_context_preflight'
+
+
+def no_generation_usage(source):
+    return {'input_tokens': 0, 'output_tokens': 0, 'cached_input_tokens': 0, 'reasoning_tokens': 0,
+            'cost': 0, 'cost_source': source}
+
+
+def estimate_context_input(fields, *, out_of_band_images=True):
+    # Providers tokenize structured text and encode images separately. Base64
+    # length depends on compression and cannot represent visual token usage.
+    # Keep item framing in the text estimate and leave the image cost to the
+    # provider's reported window check.
+    image_count = 0
+
+    def text_fields(value):
+        nonlocal image_count
+        if isinstance(value, list):
+            return [text_fields(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if value.get('type') in ('input_image', 'image_url'):
+            image_count += 1
+            return {key: item for key, item in value.items() if key not in ('image_url', 'file_id')}
+        if 'role' in value and isinstance(value.get('images'), list):
+            image_count += len(value['images'])
+            return {key: text_fields(item) for key, item in value.items() if key != 'images'}
+        return {key: text_fields(item) for key, item in value.items()}
+
+    input_bytes = len(json.dumps(text_fields(fields) if out_of_band_images else fields, ensure_ascii=False).encode('utf-8'))
+    return math.ceil(input_bytes / 3) + 256, image_count
+
+
 def incomplete_public_output(value, api):
     """Retain public text/argument fragments without private reasoning items."""
     if api == 'responses':
@@ -287,19 +323,48 @@ class ModelClient:
     def native_tools(self):
         return self.api == 'responses'
 
-    def build_request(self, messages, json_mode=True, tools=None, max_output_tokens=None):
+    def prepare_request(self, messages, json_mode=True, tools=None, max_output_tokens=None, *, output_stage=None):
+        from .output_budget import output_allocation
         from .policy import ensure_research_messages
-        messages = ensure_research_messages(messages, self.config,
-            self.config.get('output_stage') or self.config.get('research_stage'))
+
+        stage = output_stage or self.config.get('output_stage') or self.config.get('research_stage')
+        messages = ensure_research_messages(messages, self.config, stage)
+        endpoint, payload = self._request_payload(messages, json_mode, tools)
+        input_tokens, image_count = self._estimate_context_input(payload)
+        allocation = output_allocation(self.config, messages, stage=stage, requested=max_output_tokens,
+                                       estimated_input_tokens=input_tokens)
+        if image_count:
+            allocation['unestimated_image_inputs'] = image_count
+        if self.api == 'responses' and allocation['tokens'] < 16:
+            # The Responses API requires at least 16 max_output_tokens.
+            remaining = allocation['remaining_context_tokens']
+            if remaining is None or remaining >= 16:
+                raise ProviderError('The configured Responses output limit must allow at least 16 tokens',
+                                    code='configuration')
+            allocation.update(tokens=0, source='context_window_exhausted', minimum_output_tokens=16)
+        if allocation['tokens']:
+            if self.api == 'ollama':
+                payload['options']['num_predict'] = allocation['tokens']
+            elif self.api == 'chat_completions':
+                payload['max_tokens'] = allocation['tokens']
+            elif self.api == 'responses':
+                payload['max_output_tokens'] = allocation['tokens']
+        return endpoint, payload, allocation
+
+    def build_request(self, messages, json_mode=True, tools=None, max_output_tokens=None):
+        endpoint, payload, allocation = self.prepare_request(messages, json_mode, tools, max_output_tokens)
+        self._require_output_capacity(allocation)
+        return endpoint, payload
+
+    @staticmethod
+    def _require_output_capacity(allocation):
+        if allocation['tokens'] < 1:
+            raise ProviderError('No output capacity remains in the declared model context window',
+                                code='context_window_exceeded',
+                                usage=no_generation_usage('local_context_preflight'))
+
+    def _request_payload(self, messages, json_mode, tools):
         cfg, model = self.config, self.provider['model']
-        maximum = (max_output_tokens if max_output_tokens is not None else
-                   cfg.get('max_output_tokens', cfg.get('max_tokens')))
-        if maximum is None:
-            from .output_budget import output_allocation
-            maximum = output_allocation(cfg, messages)['tokens']
-        maximum = int(maximum)
-        if maximum <= 0:
-            raise ProviderError('Maximum output tokens must be positive', code='configuration')
         plain = [{'role': m['role'], 'content': m['content']} for m in messages]
         if self.api == 'codex_cli':
             if tools: raise ProviderError('Codex transport uses FOREST JSON actions, not native tool calls', code='configuration')
@@ -307,9 +372,9 @@ class ModelClient:
             return 'codex_cli', request_payload(messages, json_mode, cfg.get('_forest_action_schema'))
         if self.api == 'ollama':
             ollama_messages = [{**m, **({'images': messages[index]['images']} if messages[index].get('images') else {})} for index, m in enumerate(plain)]
-            options = {'temperature': cfg.get('temperature', .2), 'num_predict': maximum}
-            declared_context = (cfg.get('model_capabilities') or {}).get('context_window_tokens') if isinstance(cfg.get('model_capabilities'), dict) else None
-            context = cfg.get('context_length', cfg.get('context_window_tokens', declared_context))
+            options = {'temperature': cfg.get('temperature', .2)}
+            from .output_budget import model_capabilities
+            context = model_capabilities(cfg).get('context_window_tokens')
             if context is not None:
                 options['num_ctx'] = context
             payload = {'model': model, 'messages': ollama_messages, 'stream': False, 'options': options}
@@ -317,12 +382,12 @@ class ModelClient:
                 payload['format'] = 'json'
             return '/api/chat', payload
         if self.api == 'chat_completions':
-            payload = {'model': model, 'messages': plain, 'temperature': cfg.get('temperature', .2), 'max_tokens': maximum}
+            payload = {'model': model, 'messages': plain, 'temperature': cfg.get('temperature', .2)}
             if json_mode and cfg.get('json_mode', True):
                 payload['response_format'] = {'type': 'json_object'}
             return '/chat/completions', payload
         payload = {'model': model, 'input': responses_input(messages), 'store': False,
-                   'include': ['reasoning.encrypted_content'], 'max_output_tokens': maximum}
+                   'include': ['reasoning.encrypted_content']}
         # Only explicitly selected per-model parameters are sent. In particular,
         # legacy temperature defaults are not applied to reasoning models.
         parameters = cfg.get('model_parameters') or {}
@@ -338,6 +403,12 @@ class ModelClient:
             payload['text'] = {**payload.get('text', {}), 'format': {'type': 'json_object'}}
         return '/responses', payload
 
+    def _estimate_context_input(self, payload):
+        if self.api == 'codex_cli':
+            from .codex_transport import context_fields
+            return estimate_context_input(context_fields(payload, self.config), out_of_band_images=False)
+        return estimate_context_input({key: payload[key] for key in ('messages', 'input', 'tools') if key in payload})
+
     def _event(self, phase, **fields):
         if self.request_guard:
             return self.request_guard({'phase': phase, 'provider_id': self.provider.get('id'),
@@ -347,22 +418,21 @@ class ModelClient:
     def complete(self, messages, json_mode=True, tools=None, max_output_tokens=None,
                  output_stage=None, recover_truncation=True, _output_recovery_depth=0,
                  _output_recovery_history=None):
-        from .policy import ensure_research_messages
-        output_stage = output_stage or self.config.get('output_stage') or self.config.get('research_stage')
-        messages = ensure_research_messages(messages, self.config, output_stage)
         self._discover_local_capabilities()
         recovery_history = list(_output_recovery_history or [])
-        if max_output_tokens is None:
-            from .output_budget import output_allocation
-            max_output_tokens = output_allocation(self.config, messages, stage=output_stage)['tokens']
-            if max_output_tokens < 1:
-                raise ProviderError('No output capacity remains in the declared model context window',
-                                    code='context_window_exceeded')
-        if self.api == 'codex_cli':
-            if tools: raise ProviderError('Codex transport uses FOREST JSON actions, not native tool calls',code='configuration')
-            from .codex_transport import complete
-            return complete(self, messages, json_mode, max_output_tokens=max_output_tokens)
+        configured_stage = self.config.get('output_stage') or self.config.get('research_stage')
+        if output_stage and output_stage != configured_stage:
+            from .policy import ensure_research_messages
+            messages = ensure_research_messages(messages, self.config, output_stage)
+        if self.api == 'codex_cli' or (max_output_tokens is None and output_stage and output_stage != configured_stage):
+            _, _, allocation = self.prepare_request(
+                messages, json_mode, tools, max_output_tokens, output_stage=output_stage)
+            self._require_output_capacity(allocation)
+            max_output_tokens = allocation['tokens']
         endpoint, payload = self.build_request(messages, json_mode, tools, max_output_tokens=max_output_tokens)
+        if self.api == 'codex_cli':
+            from .codex_transport import complete
+            return complete(self, payload, max_output_tokens=max_output_tokens)
         requested_limit = payload.get('max_output_tokens', payload.get('max_tokens', payload.get('options', {}).get('num_predict')))
         cfg, start = self.config, time.monotonic()
         retries = max(0, min(4, int(cfg.get('max_retries', 2))))
@@ -398,8 +468,7 @@ class ModelClient:
                     if rejected_context:
                         raise ProviderError('Provider rejected the input before generation because its context window was exceeded',
                             code='context_window_exceeded', request_id=request_id, http_status=code,
-                            usage={'input_tokens': 0, 'output_tokens': 0, 'cached_input_tokens': 0, 'reasoning_tokens': 0,
-                                   'cost': 0, 'cost_source': 'explicit_pre_generation_rejection'})
+                            usage=no_generation_usage('explicit_pre_generation_rejection'))
                     if retryable and attempt < retries:
                         try:
                             delay = float(response.headers.get('retry-after', 2 ** attempt))
@@ -435,7 +504,8 @@ class ModelClient:
                             and error.code == 'incomplete_response' and error.incomplete_reason == 'max_output_tokens'
                             and not error.ambiguous):
                         from .output_budget import grow_output_allocation
-                        next_limit = grow_output_allocation(cfg, messages, error.requested_output_tokens)
+                        next_limit = grow_output_allocation(cfg, messages, error.requested_output_tokens,
+                            estimated_input_tokens=self._estimate_context_input(payload)[0])
                         if next_limit:
                             attempt = {'request_id': error.request_id, 'response_id': error.response_id,
                                 'model': error.model or self.provider['model'], 'requested_output_tokens': error.requested_output_tokens,

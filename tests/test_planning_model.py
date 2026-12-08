@@ -284,3 +284,28 @@ def test_ambiguous_transport_failure_is_not_retried(tmp_path):
     with pytest.raises(ProviderError, match='Outcome unknown'):
         context_model_json(client, [{'role': 'user', 'content': 'Return JSON.'}], tmp_path)
     assert client.calls == 1
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_planning_keeps_local_window_failures_without_counting_a_model_request(tmp_path, managed):
+    from research.agents.provider import no_generation_usage
+
+    class Driver(ProtocolDriver):
+        blocked = False
+
+        def complete(self, messages, json_mode=True, tools=None):
+            if not self.blocked and bool(tools) == managed:
+                self.blocked = True
+                raise ProviderError('Local input will not fit', code='context_window_exceeded',
+                                    usage=no_generation_usage('local_context_preflight'))
+            return super().complete(messages, json_mode, tools)
+
+    driver = Driver(tmp_path)
+    _, response = context_model_json(driver, [
+        {'role': 'system', 'content': 'Return valid planning JSON.'},
+        {'role': 'user', 'content': 'Review evidence.'},
+    ], tmp_path, materials={'evidence.txt': 'Evidence'} if managed else None)
+    state = json.loads((Path(response['context_session_path']) / 'session.json').read_text())
+    assert driver.blocked
+    assert response['model_requests'] == state['model_requests'] == len(driver.requests)
+    assert state['failures'][0]['usage']['cost_source'] == 'local_context_preflight'

@@ -19,20 +19,17 @@ import json
 from research.agents import runtime
 from services.api.db import Session, TaskRun
 
-class PermissionModelFixture:
+class PermissionModelFixture(runtime.ModelClient):
     native_tools = False
     api = 'codex_cli'
     request_guard = True
 
     def __init__(self, provider, credential=None, allow_paid=False):
+        self.provider = provider
         self.config = deepcopy(provider.get('config', {}))
 
     def _discover_local_capabilities(self):
         pass
-
-    def build_request(self, messages, tools=None, max_output_tokens=None):
-        return 'test-fixture', {'messages': messages, 'tools': tools,
-            'max_output_tokens': max_output_tokens}
 
     def complete(self, messages, **kwargs):
         return {'model': 'deterministic-permission-fixture',

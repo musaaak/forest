@@ -44,7 +44,8 @@ def record_provider_failure(state, error, elapsed, model):
     return turn
 
 
-def prepare_output_recovery(state, error, config, allowed, *, messages=None, output_budget=None):
+def prepare_output_recovery(state, error, config, allowed, *, messages=None, output_budget=None,
+                            estimated_input_tokens=None):
     """Recover only a reported token truncation; partial output is never parsed."""
     maximum = recovery_attempt_limit(config)
     recovery = state.get('output_recovery', {})
@@ -60,7 +61,8 @@ def prepare_output_recovery(state, error, config, allowed, *, messages=None, out
     next_budget = None
     if isinstance(previous, int) and previous > 0 and messages is not None:
         try:
-            next_budget = grow_output_allocation(config, messages, previous)
+            next_budget = grow_output_allocation(config, messages, previous,
+                                                 estimated_input_tokens=estimated_input_tokens)
         except ValueError:
             return False
     state['output_recovery'] = {'used': used + 1, 'executed_actions': executed_actions, 'pending': True,

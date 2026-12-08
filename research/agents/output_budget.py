@@ -69,10 +69,10 @@ def model_capabilities(config):
         value = declared.get(field)
         if value is not None:
             result[field] = _positive_int(value, f'model_capabilities.{field}')
-    if 'context_window_tokens' not in result:
-        explicit_context = config.get('context_length', config.get('context_window_tokens'))
-        if explicit_context is not None:
-            result['context_window_tokens'] = _positive_int(explicit_context, 'context window tokens')
+    explicit_context = config.get('context_length', config.get('context_window_tokens'))
+    if explicit_context is not None:
+        explicit_context = _positive_int(explicit_context, 'context window tokens')
+        result['context_window_tokens'] = min(result.get('context_window_tokens', explicit_context), explicit_context)
     if result:
         result['source'] = declared.get('source', 'provider_config')
     return result
@@ -113,15 +113,15 @@ def _stage_target(config, stage, *, known_output_capacity):
     return _positive_int(explicit, 'adaptive output target')
 
 
-def output_allocation(config, messages, *, stage=None, requested=None):
+def output_allocation(config, messages, *, stage=None, requested=None, estimated_input_tokens=None):
     """Allocate tokens for one request and describe all binding constraints."""
     config = config or {}
     capabilities = model_capabilities(config)
     policy = config.get('adaptive_output_budget') or {}
     if not isinstance(policy, dict):
         raise ValueError('adaptive_output_budget must be an object')
-    fallback = _positive_int(config.get('adaptive_output_fallback_tokens', DEFAULT_FALLBACK_TOKENS),
-                             'adaptive_output_fallback_tokens')
+    _positive_int(config.get('adaptive_output_fallback_tokens', DEFAULT_FALLBACK_TOKENS),
+                  'adaptive_output_fallback_tokens')
     prior = _stage_target(config, stage, known_output_capacity=bool(
         {'max_output_tokens', 'context_window_tokens'} & capabilities.keys()))
     # Old max_output_tokens/max_tokens fields historically described request
@@ -138,11 +138,14 @@ def output_allocation(config, messages, *, stage=None, requested=None):
         target = min(target, capabilities['max_output_tokens'])
         constraints.append('declared_model_output_limit')
     context = capabilities.get('context_window_tokens')
-    if context is not None:
-        remaining = context - _estimated_input_tokens(messages)
+    if estimated_input_tokens is None:
+        estimated_input_tokens = _estimated_input_tokens(messages)
+    remaining = context - estimated_input_tokens if context is not None else None
+    if remaining is not None:
         if remaining < MIN_OUTPUT_TOKENS:
             return {'tokens': 0, 'capabilities': capabilities, 'source': 'context_window_exhausted',
-                    'constraints': ['declared_context_window'], 'remaining_context_tokens': remaining}
+                    'constraints': ['declared_context_window'], 'estimated_input_tokens': estimated_input_tokens,
+                    'remaining_context_tokens': remaining}
         target = min(target, remaining)
         constraints.append('declared_context_window')
     if 'max_output_tokens' not in capabilities:
@@ -153,11 +156,11 @@ def output_allocation(config, messages, *, stage=None, requested=None):
         constraints.append('conservative_fallback')
     return {'tokens': max(MIN_OUTPUT_TOKENS, target), 'capabilities': capabilities,
             'source': capabilities.get('source', 'provider_config') if capabilities else 'conservative_fallback',
-            'constraints': constraints, 'estimated_input_tokens': _estimated_input_tokens(messages),
-            'remaining_context_tokens': context - _estimated_input_tokens(messages) if context is not None else None}
+            'constraints': constraints, 'estimated_input_tokens': estimated_input_tokens,
+            'remaining_context_tokens': remaining}
 
 
-def grow_output_allocation(config, messages, previous, *, stage=None):
+def grow_output_allocation(config, messages, previous, *, estimated_input_tokens=None):
     """Grow only within declared capacity; return None when splitting is needed."""
     capabilities = model_capabilities(config)
     maximum = capabilities.get('max_output_tokens')
@@ -166,7 +169,9 @@ def grow_output_allocation(config, messages, previous, *, stage=None):
         return None
     # A declared context window is itself a rigorous per-request ceiling even
     # for providers that do not publish a distinct completion-token limit.
-    remaining = context - _estimated_input_tokens(messages) if context is not None else maximum
+    if estimated_input_tokens is None:
+        estimated_input_tokens = _estimated_input_tokens(messages)
+    remaining = context - estimated_input_tokens if context is not None else maximum
     ceiling = remaining if maximum is None else min(maximum, remaining)
     if ceiling <= previous:
         return None
